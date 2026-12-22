@@ -56,13 +56,21 @@ def describe_when_getting_workflow_runs() -> None:
             "name": "CI",
             "conclusion": "success",
             "created_at": "2024-01-01T10:00:00Z",
-            "path": ".github/workflows/ci.yml"
+            "path": ".github/workflows/ci.yml",
+            "run_started_at": "2024-01-01T10:00:05Z",
+            "updated_at": "2024-01-01T10:08:05Z",
+            "run_attempt": 1,
+            "head_branch": "main"
         },
         {
             "name": "CodeQL",
             "conclusion": "failure",
             "created_at": "2024-01-02T10:00:00Z",
-            "path": ".github/workflows/codeql.yml"
+            "path": ".github/workflows/codeql.yml",
+            "run_started_at": "2024-01-02T10:00:05Z",
+            "updated_at": "2024-01-02T10:03:05Z",
+            "run_attempt": 2,
+            "head_branch": "dependabot/nuget/Foo-1.2.3"
         }
     ]
 }
@@ -87,6 +95,15 @@ def describe_when_getting_workflow_runs() -> None:
             def it_returns_correct_conclusion(results: list) -> None:
                 assert results[0]["conclusion"] == "success"
                 assert results[1]["conclusion"] == "failure"
+
+            def it_returns_the_fields_needed_for_duration_and_bot_metrics(
+                results: list,
+            ) -> None:
+                assert results[1]["path"] == ".github/workflows/codeql.yml"
+                assert results[1]["run_started_at"] == "2024-01-02T10:00:05Z"
+                assert results[1]["updated_at"] == "2024-01-02T10:03:05Z"
+                assert results[1]["run_attempt"] == 2
+                assert results[1]["head_branch"] == "dependabot/nuget/Foo-1.2.3"
 
         def describe_given_multiple_pages_of_runs() -> None:
             PAGE1_RESULT = """

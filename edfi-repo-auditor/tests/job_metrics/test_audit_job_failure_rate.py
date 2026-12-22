@@ -116,3 +116,66 @@ def describe_audit_job_failure_rate() -> None:
             result = audit_job_failure_rate(runs)
 
             assert result["Job Failure Rate - Unknown (%)"] == 50.0
+
+    def describe_given_a_workflow_renamed_within_the_window() -> None:
+        def it_reports_one_row_under_the_latest_name() -> None:
+            runs: List[Dict] = [
+                {
+                    "name": "Old CI",
+                    "path": ".github/workflows/ci.yml",
+                    "conclusion": "failure",
+                    "created_at": "2024-01-01T10:00:00Z",
+                },
+                {
+                    "name": "CI",
+                    "path": ".github/workflows/ci.yml",
+                    "conclusion": "success",
+                    "created_at": "2024-01-02T10:00:00Z",
+                },
+            ]
+
+            result = audit_job_failure_rate(runs)
+
+            assert result["Job Failure Rate - CI (%)"] == 50.0
+            assert "Job Failure Rate - Old CI (%)" not in result
+
+    def describe_given_two_workflow_files_with_the_same_name() -> None:
+        def it_keeps_a_separate_row_per_file() -> None:
+            runs: List[Dict] = [
+                {
+                    "name": "CI",
+                    "path": ".github/workflows/a.yml",
+                    "conclusion": "failure",
+                },
+                {
+                    "name": "CI",
+                    "path": ".github/workflows/b.yml",
+                    "conclusion": "success",
+                },
+            ]
+
+            result = audit_job_failure_rate(runs)
+
+            assert result["Job Failure Rate - CI (%)"] == 100.0
+            assert result["Job Failure Rate - CI (.github/workflows/b.yml) (%)"] == 0.0
+
+    def describe_given_dependabot_update_runs() -> None:
+        def it_reports_them_as_one_dependabot_updates_row() -> None:
+            path = "dynamic/dependabot/dependabot-updates"
+            runs: List[Dict] = [
+                {
+                    "name": "nuget in /Application - Update #1",
+                    "path": path,
+                    "conclusion": "success",
+                },
+                {
+                    "name": "nuget in /Application - Update #2",
+                    "path": path,
+                    "conclusion": "failure",
+                },
+            ]
+
+            result = audit_job_failure_rate(runs)
+
+            assert result["Job Failure Rate - Dependabot Updates (%)"] == 50.0
+            assert not any("nuget in" in key for key in result)

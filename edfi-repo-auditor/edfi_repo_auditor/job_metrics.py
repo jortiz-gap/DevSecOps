@@ -4,15 +4,17 @@
 # See the LICENSE and NOTICES files in the project root for more information.
 
 """
-Job Failure Rate metrics module.
+Workflow reliability metrics module.
 
-Computes the percentage of GitHub Actions workflow runs that concluded as a
-failure over the last 30 days, both overall and broken out per workflow.
+Computes, over the last 30 days of GitHub Actions workflow runs: the
+percentage of runs that concluded as a failure (overall and per workflow),
+the median and p90 duration of successful runs per workflow, and the share
+of each workflow's failures that came from Dependabot branches.
 """
 
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List
+from typing import Dict, List, Optional, Set
 
 from edfi_repo_auditor.github_client import GitHubClient
 
@@ -26,38 +28,126 @@ FAILURE_CONCLUSIONS = {"failure", "timed_out", "action_required", "startup_failu
 # Conclusions that count as a successful run.
 SUCCESS_CONCLUSIONS = {"success"}
 
+# Fewer successful runs than this and the median / p90 are not meaningful.
+MIN_DURATION_SAMPLE = 5
+
+BOT_BRANCH_PREFIX = "dependabot/"
+
+# Dependabot runs all share one path, but each run's name describes the
+# individual update ("nuget in /Application ... Update #123"), so the run
+# name is not a useful label for that path.
+WORKFLOW_LABELS = {"dynamic/dependabot/dependabot-updates": "Dependabot Updates"}
+
 JOB_FAILURE_RATE_KEY = "Job Failure Rate (%)"
 TOTAL_WORKFLOW_RUNS_KEY = "Total Workflow Runs (last 30 days)"
 
 
-def _job_failure_rate_key(workflow_name: str) -> str:
+def _job_failure_rate_key(label: str) -> str:
+    return f"Job Failure Rate - {label} (%)"
+
+
+def _median_duration_key(label: str) -> str:
+    return f"Median Duration - {label} (min)"
+
+
+def _p90_duration_key(label: str) -> str:
+    return f"P90 Duration - {label} (min)"
+
+
+def _bot_failure_share_key(label: str) -> str:
+    return f"Bot Failure Share - {label} (%)"
+
+
+def _parse_datetime(value: object) -> Optional[datetime]:
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _workflow_label(group_key: str, workflow_runs: List[Dict]) -> str:
     """
-    Note: two runs with the same display `name` are grouped under one key
-    even if they come from different workflow files (or from a workflow
-    that was renamed mid-window), since GitHub Actions run names are not
-    guaranteed unique.
+    Label a workflow with the name of its most recent run, so a workflow
+    renamed mid-window keeps one row under its current name.
     """
-    return f"Job Failure Rate - {workflow_name} (%)"
+    if group_key in WORKFLOW_LABELS:
+        return WORKFLOW_LABELS[group_key]
+    latest = max(workflow_runs, key=lambda run: run.get("created_at") or "")
+    return latest.get("name") or "Unknown"
+
+
+def _successful_durations_minutes(workflow_runs: List[Dict]) -> List[float]:
+    """
+    Durations of successful first-attempt runs. Re-runs are excluded because
+    `run_started_at` is reset on each attempt while the wait between attempts
+    is not part of the run's own duration.
+    """
+    durations: List[float] = []
+    for run in workflow_runs:
+        if run.get("conclusion") not in SUCCESS_CONCLUSIONS:
+            continue
+        if (run.get("run_attempt") or 1) != 1:
+            continue
+        started = _parse_datetime(run.get("run_started_at"))
+        ended = _parse_datetime(run.get("updated_at"))
+        if started is None or ended is None or ended < started:
+            continue
+        durations.append((ended - started).total_seconds() / 60)
+    return sorted(durations)
+
+
+def _nearest_rank(sorted_values: List[float], fraction: float) -> Optional[float]:
+    if len(sorted_values) < MIN_DURATION_SAMPLE:
+        return None
+    return round(sorted_values[int(len(sorted_values) * fraction)], 2)
+
+
+def _bot_failure_share(workflow_runs: List[Dict]) -> Optional[float]:
+    failures = [
+        run for run in workflow_runs if run["conclusion"] in FAILURE_CONCLUSIONS
+    ]
+    if not failures:
+        return None
+    from_bots = sum(
+        1
+        for run in failures
+        if (run.get("head_branch") or "").startswith(BOT_BRANCH_PREFIX)
+    )
+    return round((from_bots / len(failures)) * 100, 2)
 
 
 def audit_job_failure_rate(runs: List[Dict]) -> Dict[str, object]:
     """
-    Compute the Job Failure Rate, overall and per workflow.
+    Compute the Job Failure Rate overall, and per workflow the failure rate,
+    the median / p90 duration of successful runs, and the bot failure share.
 
     Only runs with conclusion in FAILURE_CONCLUSIONS or SUCCESS_CONCLUSIONS
     are counted; runs with conclusion "cancelled", "skipped", "neutral", or
     no conclusion (still in progress) are excluded from both the numerator
     and the denominator.
 
+    Runs are grouped by workflow file `path` (falling back to `name` when the
+    path is missing) and each group is labeled with its most recent run name.
+
     Args:
-        runs: List of workflow run dicts, each with "name" and "conclusion"
+        runs: List of workflow run dicts, each with "name", "path",
+              "conclusion", "created_at", "run_started_at", "updated_at",
+              "run_attempt" and "head_branch"
 
     Returns:
         Dictionary with:
+        - Total Workflow Runs (last 30 days): count of countable runs
         - Job Failure Rate (%): overall failure rate (float or None if no
           countable runs)
-        - Job Failure Rate - <workflow name> (%): failure rate per workflow
-        - Total Workflow Runs (last 30 days): count of countable runs
+        - per workflow, in this order:
+          - Job Failure Rate - <workflow> (%)
+          - Median Duration - <workflow> (min): None if fewer than
+            MIN_DURATION_SAMPLE successful first-attempt runs
+          - P90 Duration - <workflow> (min): same rule as the median
+          - Bot Failure Share - <workflow> (%): share of the failures that
+            ran on a Dependabot branch, None if there were no failures
     """
     counted_runs = [
         run
@@ -81,16 +171,28 @@ def audit_job_failure_rate(runs: List[Dict]) -> Dict[str, object]:
 
     runs_by_workflow: Dict[str, List[Dict]] = {}
     for run in counted_runs:
-        workflow_name = run.get("name") or "Unknown"
-        runs_by_workflow.setdefault(workflow_name, []).append(run)
+        group_key = run.get("path") or run.get("name") or "Unknown"
+        runs_by_workflow.setdefault(group_key, []).append(run)
 
-    for workflow_name, workflow_runs in runs_by_workflow.items():
+    used_labels: Set[str] = set()
+    for group_key, workflow_runs in runs_by_workflow.items():
+        label = _workflow_label(group_key, workflow_runs)
+        # Two workflow files can share a display name; keep their rows apart.
+        if label in used_labels:
+            label = f"{label} ({group_key})"
+        used_labels.add(label)
+
         failures = sum(
             1 for run in workflow_runs if run["conclusion"] in FAILURE_CONCLUSIONS
         )
-        result[_job_failure_rate_key(workflow_name)] = round(
+        result[_job_failure_rate_key(label)] = round(
             (failures / len(workflow_runs)) * 100, 2
         )
+
+        durations = _successful_durations_minutes(workflow_runs)
+        result[_median_duration_key(label)] = _nearest_rank(durations, 0.5)
+        result[_p90_duration_key(label)] = _nearest_rank(durations, 0.9)
+        result[_bot_failure_share_key(label)] = _bot_failure_share(workflow_runs)
 
     return result
 
@@ -99,7 +201,7 @@ def get_job_failure_metrics(
     client: GitHubClient, owner: str, repository: str
 ) -> Dict[str, object]:
     """
-    Get Job Failure Rate metrics for a repository.
+    Get workflow reliability metrics for a repository.
 
     Args:
         client: GitHubClient instance

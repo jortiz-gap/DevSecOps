@@ -438,7 +438,8 @@ class GitHubClient:
             per_page: Results per page (max 100)
 
         Returns:
-            List of run records with name, conclusion, created_at, path
+            List of run records with name, conclusion, created_at, path,
+            run_started_at, updated_at, run_attempt, head_branch
         """
         if len(owner.strip()) == 0:
             raise ValueError("owner cannot be blank")
@@ -518,6 +519,10 @@ class GitHubClient:
                         "conclusion": run.get("conclusion"),
                         "created_at": run.get("created_at"),
                         "path": run.get("path"),
+                        "run_started_at": run.get("run_started_at"),
+                        "updated_at": run.get("updated_at"),
+                        "run_attempt": run.get("run_attempt"),
+                        "head_branch": run.get("head_branch"),
                     }
                 )
 
